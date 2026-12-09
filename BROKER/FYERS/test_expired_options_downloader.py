@@ -1,4 +1,3 @@
-
 import tempfile
 import unittest
 
@@ -75,6 +74,28 @@ class TestExpiredOptionsDownloader(unittest.TestCase):
             "volume": [5000],
         })
 
+        # Fake validation and Parquet round-trip for isolated unit tests.
+        self.persisted_df = pd.DataFrame()
+        self.mock_parquet = Path(self.temp_dir.name) / "mock.parquet"
+        self.api._validate_history_frame.side_effect = (
+            lambda df, symbol, start, end: df.copy()
+        )
+
+        def fake_save(df, symbol, resolution):
+            if self.persisted_df.empty:
+                self.persisted_df = df.copy()
+            else:
+                self.persisted_df = pd.concat(
+                    [self.persisted_df, df], ignore_index=True
+                ).drop_duplicates(subset=["timestamp", "symbol"], keep="last")
+            self.mock_parquet.touch()
+            return self.mock_parquet
+
+        self.api._save_history.side_effect = fake_save
+        self.api.load_saved_history.side_effect = (
+            lambda symbol, resolution: self.persisted_df.copy()
+        )
+
     # -----------------------------------------------------
     # Initialization
     # -----------------------------------------------------
@@ -150,7 +171,7 @@ class TestExpiredOptionsDownloader(unittest.TestCase):
             end_date=pd.Timestamp("2025-03-27").date(),
             include_oi=True,
             include_greeks=True,
-            save=True,
+            save=False,
         )
 
     def test_completed_contract_is_skipped(self):
@@ -378,6 +399,175 @@ class TestExpiredOptionsDownloader(unittest.TestCase):
             self.api.get_expiry_dates.call_count,
             2,
         )
+    
+    # -----------------------------------------------------
+    # Multi-chunk interruption and recovery
+    # -----------------------------------------------------
+
+    def test_failed_third_chunk_resumes_without_redownloading_first_two(self):
+        symbol = "NSE:NIFTY25MAR23000CE"
+
+        start_date = "2025-01-01"
+        end_date = "2025-10-08"
+
+        # First two chunks succeed; third chunk fails.
+        self.api.get_expired_option_history.side_effect = [
+            self.sample_df,
+            self.sample_df,
+            RuntimeError("Simulated interruption"),
+        ]
+
+        first_result = self.downloader.download_contract(
+            symbol,
+            start_date,
+            end_date,
+        )
+
+        self.assertEqual(first_result["status"], "failed")
+        self.assertEqual(first_result["completed_chunks"], 2)
+
+        # Exactly three chunks were attempted.
+        self.assertEqual(
+            self.api.get_expired_option_history.call_count,
+            3,
+        )
+
+        # Simulate restarting the downloader.
+        self.api.get_expired_option_history.side_effect = None
+        self.api.get_expired_option_history.return_value = (
+            self.sample_df
+        )
+
+        restarted = ExpiredOptionsDownloader(
+            data_api=self.api,
+            progress_file=self.progress_file,
+            request_delay_seconds=0,
+            debug=False,
+        )
+
+        second_result = restarted.download_contract(
+            symbol,
+            start_date,
+            end_date,
+        )
+
+        self.assertEqual(second_result["status"], "completed")
+        self.assertEqual(second_result["completed_chunks"], 3)
+
+        # Only the third chunk should have been requested again.
+        self.assertEqual(
+            self.api.get_expired_option_history.call_count,
+            4,
+        )
+
+        retry_call = (
+            self.api.get_expired_option_history.call_args
+        )
+
+        self.assertEqual(
+            retry_call.kwargs["start_date"],
+            pd.Timestamp("2025-07-20").date(),
+        )
+
+        self.assertEqual(
+            retry_call.kwargs["end_date"],
+            pd.Timestamp("2025-10-08").date(),
+        )
+
+    def test_no_data_chunk_is_not_retried_after_restart(self):
+        symbol = "NSE:NIFTY25MAR23000CE"
+
+        start_date = "2025-01-01"
+        end_date = "2025-10-08"
+
+        # First chunk succeeds.
+        # Second chunk returns no data.
+        # Third chunk fails.
+        self.api.get_expired_option_history.side_effect = [
+            self.sample_df,
+            pd.DataFrame(),
+            RuntimeError("Simulated interruption"),
+        ]
+
+        first_result = self.downloader.download_contract(
+            symbol,
+            start_date,
+            end_date,
+        )
+
+        self.assertEqual(first_result["status"], "failed")
+        self.assertEqual(first_result["completed_chunks"], 1)
+        self.assertEqual(first_result["no_data_chunks"], 1)
+
+        self.assertEqual(
+            self.api.get_expired_option_history.call_count,
+            3,
+        )
+
+        # Restart and allow the failed chunk to succeed.
+        self.api.get_expired_option_history.side_effect = None
+        self.api.get_expired_option_history.return_value = (
+            self.sample_df
+        )
+
+        restarted = ExpiredOptionsDownloader(
+            data_api=self.api,
+            progress_file=self.progress_file,
+            request_delay_seconds=0,
+            debug=False,
+        )
+
+        second_result = restarted.download_contract(
+            symbol,
+            start_date,
+            end_date,
+        )
+
+        self.assertEqual(second_result["status"], "completed")
+        self.assertEqual(second_result["completed_chunks"], 2)
+        self.assertEqual(second_result["no_data_chunks"], 1)
+
+        # The first successful and second no-data chunks
+        # must not be requested again.
+        self.assertEqual(
+            self.api.get_expired_option_history.call_count,
+            4,
+        )
+
+        retry_call = (
+            self.api.get_expired_option_history.call_args
+        )
+
+        self.assertEqual(
+            retry_call.kwargs["start_date"],
+            pd.Timestamp("2025-07-20").date(),
+        )
+
+        self.assertEqual(
+            retry_call.kwargs["end_date"],
+            pd.Timestamp("2025-10-08").date(),
+        )
+
+
+    def test_chunk_is_not_completed_when_parquet_readback_fails(self):
+        self.api.get_expired_option_history.return_value = self.sample_df
+        self.api.load_saved_history.side_effect = RuntimeError("Read-back failed")
+        result = self.downloader.download_contract(
+            "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+        )
+        self.assertEqual(result["status"], "failed")
+        progress = next(iter(self.downloader.get_progress().values()))
+        chunk = next(iter(progress["chunks"].values()))
+        self.assertEqual(chunk["status"], "failed")
+
+    def test_invalid_chunk_is_not_saved_or_completed(self):
+        self.api.get_expired_option_history.return_value = self.sample_df
+        self.api._validate_history_frame.side_effect = ValueError("Invalid candle")
+        result = self.downloader.download_contract(
+            "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+        )
+        self.assertEqual(result["status"], "failed")
+        self.api._save_history.assert_not_called()
 
 
 if __name__ == "__main__":

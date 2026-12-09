@@ -80,7 +80,9 @@ class ExpiredOptionsDownloader:
         Return the most recent two-year date range,
         ending yesterday.
         """
-        end_date = date.today() - timedelta(days=1)
+        from zoneinfo import ZoneInfo
+
+        end_date = datetime.now(ZoneInfo("Asia/Kolkata")).date() - timedelta(days=1)
         start_date = end_date - timedelta(days=730)
 
         return start_date, end_date
@@ -155,6 +157,93 @@ class ExpiredOptionsDownloader:
                 "downloads"
             ].items()
         }
+
+    def _persist_and_verify_chunk(
+        self, df: pd.DataFrame, symbol: str, chunk_start: date, chunk_end: date
+    ) -> int:
+        """Validate, persist and read back a chunk before completing it."""
+        if df is None or not isinstance(df, pd.DataFrame):
+            raise ExpiredOptionsDownloaderError(
+                "FYERS history method did not return a pandas DataFrame."
+            )
+        if df.empty:
+            return 0
+
+        validator = getattr(self.data_api, "_validate_history_frame", None)
+        if not callable(validator):
+            raise ExpiredOptionsDownloaderError(
+                "Data API does not expose _validate_history_frame; refusing to save unvalidated data."
+            )
+        validated = validator(df, symbol, chunk_start, chunk_end)
+        if validated.empty:
+            return 0
+
+        save_method = getattr(self.data_api, "_save_history", None)
+        load_method = getattr(self.data_api, "load_saved_history", None)
+        if not callable(save_method) or not callable(load_method):
+            raise ExpiredOptionsDownloaderError(
+                "Data API must provide _save_history and load_saved_history for verified persistence."
+            )
+
+        file_path = save_method(validated, symbol, self.RESOLUTION)
+        if file_path is None or not Path(file_path).is_file():
+            raise ExpiredOptionsDownloaderError(
+                "Parquet file was not created; chunk cannot be marked completed."
+            )
+
+        saved = load_method(symbol, self.RESOLUTION)
+        if not isinstance(saved, pd.DataFrame) or saved.empty:
+            raise ExpiredOptionsDownloaderError(
+                "Parquet read-back returned no data after saving the chunk."
+            )
+
+        required = ["timestamp", "symbol", "open", "high", "low", "close", "volume"]
+        missing = [column for column in required if column not in saved.columns]
+        if missing:
+            raise ExpiredOptionsDownloaderError(
+                f"Saved Parquet data is missing required columns: {missing}"
+            )
+
+        saved_timestamps = pd.to_datetime(saved["timestamp"], errors="coerce")
+        expected_timestamps = pd.to_datetime(validated["timestamp"], errors="coerce")
+        if saved_timestamps.isna().any() or expected_timestamps.isna().any():
+            raise ExpiredOptionsDownloaderError(
+                "Saved or downloaded data contains invalid timestamps."
+            )
+        if saved_timestamps.dt.tz is None or expected_timestamps.dt.tz is None:
+            raise ExpiredOptionsDownloaderError(
+                "Saved and downloaded timestamps must be timezone-aware."
+            )
+
+        saved_keys = set(zip(
+            saved["symbol"].astype(str),
+            saved_timestamps.dt.tz_convert("Asia/Kolkata").astype(str),
+        ))
+        expected_keys = set(zip(
+            validated["symbol"].astype(str),
+            expected_timestamps.dt.tz_convert("Asia/Kolkata").astype(str),
+        ))
+        if not expected_keys.issubset(saved_keys):
+            raise ExpiredOptionsDownloaderError(
+                "Parquet read-back does not contain every downloaded candle."
+            )
+
+        # Confirm core values also survived the Parquet round trip.
+        saved_index = saved.assign(
+            _timestamp=saved_timestamps.dt.tz_convert("Asia/Kolkata").astype(str)
+        ).set_index(["symbol", "_timestamp"])
+        expected_index = validated.assign(
+            _timestamp=expected_timestamps.dt.tz_convert("Asia/Kolkata").astype(str)
+        ).set_index(["symbol", "_timestamp"])
+        for column in ("open", "high", "low", "close", "volume"):
+            actual = saved_index.loc[expected_index.index, column].astype(float).to_numpy()
+            wanted = expected_index[column].astype(float).to_numpy()
+            if not (actual == wanted).all():
+                raise ExpiredOptionsDownloaderError(
+                    f"Parquet verification failed for column {column}."
+                )
+
+        return len(validated)
 
     # ---------------------------------------------------------
     # Individual contract download
@@ -298,7 +387,7 @@ class ExpiredOptionsDownloader:
                         end_date=chunk_end,
                         include_oi=include_oi,
                         include_greeks=include_greeks,
-                        save=True,
+                        save=False,
                     )
 
                     if df is None or df.empty:
@@ -306,10 +395,16 @@ class ExpiredOptionsDownloader:
                         rows = 0
                         no_data_chunks += 1
                     else:
-                        chunk_status = "completed"
-                        rows = len(df)
-                        total_rows += rows
-                        completed_chunks += 1
+                        rows = self._persist_and_verify_chunk(
+                            df, symbol, chunk_start, chunk_end
+                        )
+                        if rows == 0:
+                            chunk_status = "no_data"
+                            no_data_chunks += 1
+                        else:
+                            chunk_status = "completed"
+                            total_rows += rows
+                            completed_chunks += 1
 
                     chunk_record.update({
                         "status": chunk_status,

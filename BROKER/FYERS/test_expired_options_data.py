@@ -1,4 +1,3 @@
-
 import unittest
 from unittest.mock import Mock
 
@@ -247,6 +246,7 @@ class TestFyersExpiredOptionsData(unittest.TestCase):
             resolution="5",
             start_date="2025-03-26",
             end_date="2025-03-27",
+            save=False,
         )
 
         self.assertEqual(len(df), 1)
@@ -322,6 +322,7 @@ class TestFyersExpiredOptionsData(unittest.TestCase):
             "5",
             "2025-03-26",
             "2025-03-27",
+            save=False,
         )
 
         self.assertTrue(
@@ -408,6 +409,66 @@ class TestFyersExpiredOptionsData(unittest.TestCase):
                 "5",
                 "2025-03-26",
                 "2025-03-27",
+            )
+
+    # --------------------------------------------------
+    # DATA QUALITY VALIDATION
+    # --------------------------------------------------
+
+    def _valid_validation_frame(self):
+        return pd.DataFrame({
+            "timestamp": [pd.Timestamp("2025-03-26 09:15:00", tz="Asia/Kolkata")],
+            "symbol": ["NSE:NIFTY25MAR23000CE"],
+            "open": [100.0], "high": [105.0], "low": [98.0],
+            "close": [102.0], "volume": [500],
+        })
+
+    def test_valid_history_frame_passes_validation(self):
+        df = self.api._validate_history_frame(
+            self._valid_validation_frame(),
+            "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+        )
+        self.assertEqual(len(df), 1)
+        self.assertEqual(str(df.iloc[0]["timestamp"].tz), "Asia/Kolkata")
+
+    def test_duplicate_history_candles_are_rejected(self):
+        df = self._valid_validation_frame()
+        df = pd.concat([df, df], ignore_index=True)
+        with self.assertRaises(FyersExpiredOptionsError):
+            self.api._validate_history_frame(
+                df, "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+            )
+
+    def test_wrong_symbol_is_rejected(self):
+        df = self._valid_validation_frame()
+        df.loc[0, "symbol"] = "NSE:OTHER"
+        with self.assertRaises(FyersExpiredOptionsError):
+            self.api._validate_history_frame(
+                df, "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+            )
+
+    def test_out_of_range_timestamp_is_rejected(self):
+        df = self._valid_validation_frame()
+        df.loc[0, "timestamp"] = pd.Timestamp("2025-03-28 09:15:00", tz="Asia/Kolkata")
+        with self.assertRaises(FyersExpiredOptionsError):
+            self.api._validate_history_frame(
+                df, "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+            )
+
+    def test_invalid_ohlc_is_rejected(self):
+        df = self._valid_validation_frame()
+        df.loc[0, "high"] = 99.0
+        with self.assertRaises(FyersExpiredOptionsError):
+            self.api._validate_history_frame(
+                df, "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
+            )
+
+    def test_negative_volume_is_rejected(self):
+        df = self._valid_validation_frame()
+        df.loc[0, "volume"] = -1
+        with self.assertRaises(FyersExpiredOptionsError):
+            self.api._validate_history_frame(
+                df, "NSE:NIFTY25MAR23000CE", "2025-03-26", "2025-03-27"
             )
 
 

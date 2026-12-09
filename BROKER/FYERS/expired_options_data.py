@@ -439,6 +439,93 @@ class FyersExpiredOptionsData:
 
         return unique_contracts
 
+    def _validate_history_frame(
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        start_date,
+        end_date,
+    ) -> pd.DataFrame:
+        """Validate a candle frame before it is accepted or persisted.
+
+        Timestamps are interpreted as exchange candle timestamps and must be
+        timezone-aware in IST. Optional Greeks may be NaN; core OHLCV values
+        may not be missing or non-finite. Duplicate timestamp/symbol rows are
+        rejected rather than silently discarded.
+        """
+        if not isinstance(df, pd.DataFrame):
+            raise FyersExpiredOptionsError(
+                "Historical data must be returned as a pandas DataFrame."
+            )
+
+        if df.empty:
+            return df.copy()
+
+        required = list(self.CORE_COLUMNS)
+        missing = [column for column in required if column not in df.columns]
+        if missing:
+            raise FyersExpiredOptionsError(
+                f"Historical data is missing required columns: {missing}"
+            )
+
+        result = df.copy()
+        timestamps = pd.to_datetime(result["timestamp"], errors="coerce")
+        if timestamps.isna().any():
+            raise FyersExpiredOptionsError("Historical data contains invalid timestamps.")
+        if timestamps.dt.tz is None:
+            raise FyersExpiredOptionsError(
+                "Historical timestamps must be timezone-aware; expected Asia/Kolkata."
+            )
+        timestamps = timestamps.dt.tz_convert(self.IST)
+        result["timestamp"] = timestamps
+
+        if result["symbol"].isna().any() or not result["symbol"].eq(symbol).all():
+            raise FyersExpiredOptionsError(
+                f"Historical data contains a symbol other than {symbol}."
+            )
+
+        start = self._to_date(start_date)
+        end = self._to_date(end_date)
+        local_dates = result["timestamp"].dt.date
+        outside = (local_dates < start) | (local_dates > end)
+        if outside.any():
+            bad = result.loc[outside, "timestamp"].iloc[0]
+            raise FyersExpiredOptionsError(
+                f"Historical candle {bad} is outside requested range {start} to {end}."
+            )
+
+        numeric = ["open", "high", "low", "close", "volume"]
+        for column in numeric:
+            result[column] = pd.to_numeric(result[column], errors="coerce")
+            values = result[column]
+            if values.isna().any() or not values.map(lambda value: pd.notna(value) and abs(value) != float("inf")).all():
+                raise FyersExpiredOptionsError(
+                    f"Historical data contains missing or non-finite {column} values."
+                )
+
+        invalid_ohlc = (
+            (result["high"] < result[["open", "close", "low"]].max(axis=1))
+            | (result["low"] > result[["open", "close", "high"]].min(axis=1))
+            | (result["high"] < result["low"])
+        )
+        if invalid_ohlc.any():
+            raise FyersExpiredOptionsError("Historical data contains inconsistent OHLC values.")
+        if (result["volume"] < 0).any():
+            raise FyersExpiredOptionsError("Historical data contains negative volume.")
+
+        if "open_interest" in result.columns:
+            result["open_interest"] = pd.to_numeric(result["open_interest"], errors="coerce")
+            if (result["open_interest"].dropna() < 0).any():
+                raise FyersExpiredOptionsError("Historical data contains negative open interest.")
+
+        duplicate_mask = result.duplicated(subset=["timestamp", "symbol"], keep=False)
+        if duplicate_mask.any():
+            raise FyersExpiredOptionsError(
+                "Historical data contains duplicate timestamp/symbol candles."
+            )
+
+        return result.sort_values("timestamp").reset_index(drop=True)
+
     # ---------------------------------------------------------
     # HISTORICAL DATA PARSING
     # ---------------------------------------------------------
@@ -543,16 +630,8 @@ class FyersExpiredOptionsData:
 
         df = df[final_columns]
 
-        df = (
-            df.sort_values("timestamp")
-            .drop_duplicates(
-                subset=["timestamp", "symbol"],
-                keep="last",
-            )
-            .reset_index(drop=True)
-        )
-
-        return df
+        # Preserve duplicates here so validation can detect bad API data.
+        return df.sort_values("timestamp").reset_index(drop=True)
 
     # ---------------------------------------------------------
     # PARQUET STORAGE
@@ -822,6 +901,9 @@ class FyersExpiredOptionsData:
             )
 
             if not chunk_df.empty:
+                chunk_df = self._validate_history_frame(
+                    chunk_df, symbol, chunk_start, chunk_end
+                )
                 all_data.append(chunk_df)
 
         if not all_data:
@@ -838,13 +920,8 @@ class FyersExpiredOptionsData:
             ignore_index=True,
         )
 
-        result = (
-            result.sort_values("timestamp")
-            .drop_duplicates(
-                subset=["timestamp", "symbol"],
-                keep="last",
-            )
-            .reset_index(drop=True)
+        result = self._validate_history_frame(
+            result, symbol, start, end
         )
 
         if save:
