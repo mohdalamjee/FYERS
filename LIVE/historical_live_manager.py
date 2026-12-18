@@ -81,6 +81,7 @@ class HistoricalLiveManager:
         generator=None,
         data_dir=None,
         token_manager=None,
+        completed_candle_callback=None,
     ):
 
         if not symbols:
@@ -167,6 +168,9 @@ class HistoricalLiveManager:
         self.initializing = False
 
         self.lock = threading.RLock()
+
+        # Optional callback for strategy engines.
+        self.completed_candle_callback = completed_candle_callback
 
     # =========================================================
     # AUTHENTICATION
@@ -544,6 +548,165 @@ class HistoricalLiveManager:
             )
 
     # =========================================================
+    # DYNAMIC SYMBOL MANAGEMENT
+    # =========================================================
+
+    def add_symbols(self, symbols):
+        """Subscribe and initialize new symbols without restarting."""
+
+        if not self.running or self.live_client is None:
+            raise RuntimeError("Manager must be running before adding symbols.")
+
+        if isinstance(symbols, str):
+            raise TypeError("symbols must be a list of strings.")
+
+        if not symbols:
+            return []
+
+        cleaned = []
+
+        for symbol in symbols:
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("Every symbol must be a non-empty string.")
+            cleaned.append(symbol.strip())
+
+        new_symbols = list(dict.fromkeys(
+            symbol for symbol in cleaned
+            if symbol not in self.symbols
+        ))
+
+        if not new_symbols:
+            print("All requested symbols are already managed.")
+            return []
+
+        added = []
+
+        try:
+            # Register symbols first so incoming quotes can be buffered.
+            with self.lock:
+                for symbol in new_symbols:
+                    self.symbols.append(symbol)
+                    self.history[symbol] = pd.DataFrame(
+                        columns=self.REQUIRED_COLUMNS
+                    )
+                added.extend(new_symbols)
+
+            # Subscribe to live quotes and depth.
+            self.live_client.subscribe_symbols(new_symbols)
+
+            # Download and initialize historical data.
+            for symbol in new_symbols:
+                print(f"Initializing new symbol: {symbol}")
+
+                historical_df = self._fetch_historical_data(symbol)
+                snapshot_time = self._now()
+
+                self._initialize_symbol(
+                    symbol=symbol,
+                    historical_df=historical_df,
+                    snapshot_time=snapshot_time,
+                )
+
+                print(
+                    f"{symbol}: "
+                    f"{len(self.history[symbol])} completed candles ready."
+                )
+
+            # Replay only the buffered quotes belonging to new symbols.
+            with self.lock:
+                selected_quotes = [
+                    quote for quote in self.quote_buffer
+                    if quote.get("symbol") in new_symbols
+                ]
+
+                self.quote_buffer = [
+                    quote for quote in self.quote_buffer
+                    if quote.get("symbol") not in new_symbols
+                ]
+
+                selected_quotes.sort(
+                    key=lambda quote: (
+                        quote.get("exchange_feed_time")
+                        or quote.get("last_traded_time")
+                        or quote.get("received_at")
+                        or ""
+                    )
+                )
+
+                for quote in selected_quotes:
+                    self._process_quote(quote)
+
+            print("New symbols initialized successfully:", new_symbols)
+            return new_symbols
+
+        except Exception:
+            print("New symbol initialization failed. Rolling back.")
+
+            try:
+                self.live_client.unsubscribe_symbols(new_symbols)
+            except Exception as unsubscribe_error:
+                print("Unsubscription warning:", unsubscribe_error)
+
+            with self.lock:
+                for symbol in added:
+                    self.symbols.remove(symbol)
+                    self.history.pop(symbol, None)
+                    self.initialized_symbols.discard(symbol)
+
+                    self.generator.current_candles.pop(symbol, None)
+                    self.generator.previous_volumes.pop(symbol, None)
+                    self.generator.last_event_times.pop(symbol, None)
+
+                self.quote_buffer = [
+                    quote for quote in self.quote_buffer
+                    if quote.get("symbol") not in added
+                ]
+
+            raise
+
+    def remove_symbols(self, symbols):
+        """Unsubscribe and remove symbols from manager memory."""
+
+        if isinstance(symbols, str):
+            raise TypeError("symbols must be a list of strings.")
+
+        if not symbols:
+            return []
+
+        requested = list(dict.fromkeys(symbols))
+
+        with self.lock:
+            removable = [
+                symbol for symbol in requested
+                if symbol in self.symbols
+            ]
+
+            if not removable:
+                print("No requested symbols are currently managed.")
+                return []
+
+            # Unsubscribe before removing local state.
+            if self.live_client is not None:
+                self.live_client.unsubscribe_symbols(removable)
+
+            for symbol in removable:
+                self.symbols.remove(symbol)
+                self.history.pop(symbol, None)
+                self.initialized_symbols.discard(symbol)
+
+                self.generator.current_candles.pop(symbol, None)
+                self.generator.previous_volumes.pop(symbol, None)
+                self.generator.last_event_times.pop(symbol, None)
+
+            self.quote_buffer = [
+                quote for quote in self.quote_buffer
+                if quote.get("symbol") not in removable
+            ]
+
+        print("Removed symbols from live manager:", removable)
+        return removable
+
+    # =========================================================
     # LIVE QUOTE PROCESSING
     # =========================================================
 
@@ -609,6 +772,20 @@ class HistoricalLiveManager:
             self.history[symbol] = combined
 
         self._save_completed(completed_df)
+
+        # Forward only live completed candles to the strategy.
+        if self.completed_candle_callback is not None:
+
+            try:
+                self.completed_candle_callback(
+                    completed_candles
+                )
+
+            except Exception as callback_error:
+                print(
+                    "Completed candle callback error:",
+                    repr(callback_error)
+                )
 
     # =========================================================
     # LIVE CALLBACKS

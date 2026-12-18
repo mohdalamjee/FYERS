@@ -12,6 +12,7 @@ Import:
     from BROKER.FYERS.live_data import FyersLiveData
 """
 
+import socket
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -70,6 +71,40 @@ class FyersLiveData:
         self.socket = None
         self._subscriptions_sent = False
 
+    # =========================================================
+    # IPV4 WORKAROUND
+    # =========================================================
+
+    @staticmethod
+    def _force_ipv4():
+        """
+        Prefer IPv4 for socket connections.
+
+        This addresses the IPv6 connectivity issue observed
+        with the FYERS WebSocket endpoint.
+        """
+
+        original_getaddrinfo = socket.getaddrinfo
+
+        def ipv4_getaddrinfo(*args, **kwargs):
+            results = original_getaddrinfo(*args, **kwargs)
+
+            ipv4_results = [
+                result
+                for result in results
+                if result[0] == socket.AF_INET
+            ]
+
+            return ipv4_results or results
+
+        socket.getaddrinfo = ipv4_getaddrinfo
+
+        print("IPv4 preference enabled for socket connections.")
+
+    # =========================================================
+    # TIMESTAMP CONVERSION
+    # =========================================================
+
     @staticmethod
     def _convert_timestamp(value):
         """Convert Unix timestamp to Indian market time."""
@@ -85,6 +120,10 @@ class FyersLiveData:
 
         except (TypeError, ValueError, OSError):
             return None
+
+    # =========================================================
+    # QUOTE NORMALIZATION
+    # =========================================================
 
     @staticmethod
     def normalize_quote(message):
@@ -117,6 +156,10 @@ class FyersLiveData:
             "received_at": datetime.now(TIMEZONE).isoformat(),
         }
 
+    # =========================================================
+    # MARKET DEPTH NORMALIZATION
+    # =========================================================
+
     @staticmethod
     def normalize_depth(message):
         """Normalize a FYERS five-level DepthUpdate message."""
@@ -146,14 +189,17 @@ class FyersLiveData:
             "received_at": datetime.now(TIMEZONE).isoformat(),
         }
 
+    # =========================================================
+    # SUBSCRIPTION
+    # =========================================================
+
     def _subscribe(self):
-        """Subscribe to quotes and depth after authentication."""
+        """Subscribe only to live quotes after authentication."""
 
         if self._subscriptions_sent:
             return
 
         print("FYERS authentication confirmed.")
-
         print("Subscribing to live quotes...")
 
         self.socket.subscribe(
@@ -161,16 +207,112 @@ class FyersLiveData:
             data_type="SymbolUpdate",
         )
 
-        print("Subscribing to market depth...")
+        self._subscriptions_sent = True
+
+        print("Live quote subscription requested.")
+
+    @staticmethod
+    def _validate_symbols(symbols):
+        """Validate and deduplicate a list of symbols."""
+
+        if isinstance(symbols, str):
+            raise TypeError("symbols must be a list of strings.")
+
+        if not symbols:
+            return []
+
+        cleaned = []
+
+        for symbol in symbols:
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError(
+                    "Every symbol must be a non-empty string."
+                )
+
+            cleaned.append(symbol.strip())
+
+        return list(dict.fromkeys(cleaned))
+
+    def subscribe_symbols(self, symbols):
+        """Dynamically subscribe to additional symbols."""
+
+        new_symbols = self._validate_symbols(symbols)
+
+        if not new_symbols:
+            print("No new symbols supplied.")
+            return []
+
+        added_symbols = [
+            symbol for symbol in new_symbols
+            if symbol not in self.symbols
+        ]
+
+        if not added_symbols:
+            print("All requested symbols are already subscribed.")
+            return []
+
+        if self.socket is None or not self._subscriptions_sent:
+            self.symbols.extend(added_symbols)
+            print("Symbols added to the pending subscription list.")
+            return added_symbols
 
         self.socket.subscribe(
-            symbols=self.symbols,
+            symbols=added_symbols,
+            data_type="SymbolUpdate",
+        )
+
+        self.socket.subscribe(
+            symbols=added_symbols,
             data_type="DepthUpdate",
         )
 
-        self._subscriptions_sent = True
+        self.symbols.extend(added_symbols)
 
-        print("Quote and depth subscriptions requested.")
+        print("Dynamically subscribed:", added_symbols)
+
+        return added_symbols
+
+    def unsubscribe_symbols(self, symbols):
+        """Dynamically unsubscribe from specified symbols."""
+
+        requested_symbols = self._validate_symbols(symbols)
+
+        if not requested_symbols:
+            print("No symbols supplied for unsubscription.")
+            return []
+
+        existing_symbols = [
+            symbol for symbol in requested_symbols
+            if symbol in self.symbols
+        ]
+
+        if not existing_symbols:
+            print("None of the requested symbols are subscribed.")
+            return []
+
+        if self.socket is not None and self._subscriptions_sent:
+            self.socket.unsubscribe(
+                symbols=existing_symbols,
+                data_type="SymbolUpdate",
+            )
+
+            self.socket.unsubscribe(
+                symbols=existing_symbols,
+                data_type="DepthUpdate",
+            )
+
+        self.symbols = [
+            symbol for symbol in self.symbols
+            if symbol not in existing_symbols
+        ]
+
+        print("Unsubscribed:", existing_symbols)
+
+        return existing_symbols
+
+    # =========================================================
+    # MESSAGE HANDLERS
+    # =========================================================
 
     def _handle_message(self, message):
         """Process incoming FYERS WebSocket messages."""
@@ -219,18 +361,26 @@ class FyersLiveData:
             self.on_error(message)
 
     def _handle_close(self, message):
-        print("FYERS WebSocket closed:", message)
+        print("\n========== FYERS WEBSOCKET CLOSED ==========")
+        print("Close message:", repr(message))
+        print("============================================\n")
 
         if self.on_close:
             self.on_close(message)
 
     def _handle_connect(self):
+        self._subscriptions_sent = False
+
         """Keep the socket running; wait for authentication message."""
 
         print("FYERS WebSocket transport connected.")
         print("Waiting for authentication confirmation...")
 
         self.socket.keep_running()
+
+    # =========================================================
+    # START CONNECTION
+    # =========================================================
 
     def start(self):
         """Create and start the FYERS Data Socket connection."""
@@ -270,6 +420,9 @@ class FyersLiveData:
 
         print("Starting FYERS live data connection...")
 
+        # Apply IPv4 preference before starting the SDK connection.
+        self._force_ipv4()
+
         try:
             self.socket.connect()
 
@@ -278,6 +431,10 @@ class FyersLiveData:
             self._subscriptions_sent = False
             raise
 
+    # =========================================================
+    # STOP CONNECTION
+    # =========================================================
+
     def stop(self):
         """Close the FYERS Data Socket connection safely."""
 
@@ -285,11 +442,11 @@ class FyersLiveData:
             print("FYERS socket is not running.")
             return
 
-        socket = self.socket
+        socket_instance = self.socket
 
         try:
             print("Closing FYERS live data connection...")
-            socket.close_connection()
+            socket_instance.close_connection()
             print("FYERS live data connection closed.")
 
         except Exception as exc:
