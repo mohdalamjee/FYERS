@@ -135,3 +135,7 @@
 {"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/profile"},"timestamp":"2026-12-18 14:18:49,188+0530","service":"FyersAPIRequest"}
 {"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/history"},"timestamp":"2026-12-18 14:18:52,147+0530","service":"FyersAPIRequest"}
 {"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/history"},"timestamp":"2026-12-18 14:18:52,298+0530","service":"FyersAPIRequest"}
+{"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/profile"},"timestamp":"2026-12-18 15:18:55,520+0530","service":"FyersAPIRequest"}
+{"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/options-chain-v3"},"timestamp":"2026-12-18 15:18:56,199+0530","service":"FyersAPIRequest"}
+{"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/options-chain-v3"},"timestamp":"2026-12-18 15:18:56,433+0530","service":"FyersAPIRequest"}
+{"level":"DEBUG","location":"[get_call:174] fyersModel","message":{"Status Code":200,"API":"/profile"},"timestamp":"2026-12-18 15:18:57,002+0530","service":"FyersAPIRequest"}

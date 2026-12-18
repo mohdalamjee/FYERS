@@ -76,6 +76,7 @@ class HistoricalLiveManager:
         symbols: list[str],
         timeframe_minutes: int = 1,
         start_date: Optional[str] = None,
+        historical_days: Optional[int] = None,
         historical_downloader=None,
         live_data_factory=None,
         generator=None,
@@ -96,9 +97,8 @@ class HistoricalLiveManager:
 
         self.timeframe_minutes = timeframe_minutes
 
-        self.start_date = (
-            start_date or date.today().isoformat()
-        )
+        self.start_date = start_date
+        self.historical_days = historical_days
 
         # Remember whether the real FYERS live client is being used.
         # Authentication is automatically required for the real client.
@@ -312,12 +312,23 @@ class HistoricalLiveManager:
                 "Historical downloader has not been initialized."
             )
 
-        end_date = self._now().date().isoformat()
+        end_date = self._now().date()
+
+        if self.historical_days is not None:
+            start_date = (
+                end_date - pd.offsets.BDay(self.historical_days - 1)
+            ).date().isoformat()
+        else:
+            start_date = (
+                self.start_date or end_date.isoformat()
+            )
+
+        end_date = end_date.isoformat()
 
         df = self.downloader.get_history(
             symbol=symbol,
             resolution=str(self.timeframe_minutes),
-            start_date=self.start_date,
+            start_date=start_date,
             end_date=end_date,
             save=False,
         )
