@@ -58,7 +58,7 @@ class StrategyConfig:
 
     underlying: str = "NSE:NIFTY50-INDEX"
 
-    timeframe_minutes: int = 3
+    timeframe_minutes: int = 1
 
     ema_fast: int = 5
     ema_slow: int = 20
@@ -73,6 +73,8 @@ class StrategyConfig:
     timezone: str = "Asia/Kolkata"
 
     alerts_only: bool = True
+
+    historical_days: int = 3
 
 
 CONFIG = StrategyConfig()
@@ -487,15 +489,18 @@ def on_completed_candles(candles):
 
 def create_live_manager(ce_symbol, pe_symbol, token_manager=None):
 
+    
+
     if not ce_symbol or not pe_symbol:
         raise ValueError("Both CE and PE symbols are required.")
 
     data_dir = PROJECT_ROOT / "DATABASE" / "historical_data"
+    print("CONFIG historical_days:", CONFIG.historical_days)
 
     manager = HistoricalLiveManager(
         symbols=[ce_symbol, pe_symbol],
         timeframe_minutes=CONFIG.timeframe_minutes,
-        start_date=None,
+        historical_days=CONFIG.historical_days,
         data_dir=data_dir,
         token_manager=token_manager,
         completed_candle_callback=None
@@ -511,6 +516,7 @@ def create_live_manager(ce_symbol, pe_symbol, token_manager=None):
     print("Storage:", data_dir)
     print("Strategy callback: Disabled")
     print("Automated orders: Disabled")
+    print("MANAGER historical_days:", manager.historical_days)
 
     return manager
 

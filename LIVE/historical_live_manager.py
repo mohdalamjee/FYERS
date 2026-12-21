@@ -325,6 +325,11 @@ class HistoricalLiveManager:
 
         end_date = end_date.isoformat()
 
+        print(f"Historical lookback: {self.historical_days} days")
+        print(f"Historical start date: {start_date}")
+        print(f"Historical end date: {end_date}")
+        print(f"Historical symbol: {symbol}")
+
         df = self.downloader.get_history(
             symbol=symbol,
             resolution=str(self.timeframe_minutes),
