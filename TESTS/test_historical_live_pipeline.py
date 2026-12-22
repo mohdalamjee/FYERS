@@ -8,7 +8,7 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from LIVE.historical_live_manager import HistoricalLiveManager
+from LIVE.historical_live_manager_backup import HistoricalLiveManager
 
 
 class FakeDownloader:

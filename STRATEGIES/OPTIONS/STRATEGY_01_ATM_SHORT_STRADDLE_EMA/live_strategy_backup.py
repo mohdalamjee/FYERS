@@ -35,6 +35,25 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+import json
+from pathlib import Path
+
+STRATEGY_DIR = Path(__file__).resolve().parent
+TRADE_FILE = STRATEGY_DIR / "active_trade.json"
+
+if not TRADE_FILE.exists():
+    initial_data = {
+        "trade_status": "NO_TRADE",
+        "active_trade": None
+    }
+
+    with TRADE_FILE.open("w", encoding="utf-8") as f:
+        json.dump(initial_data, f, indent=4)
+
+    print(f"Created trade file: {TRADE_FILE}")
+else:
+    print(f"Trade file found: {TRADE_FILE}")
+
 
 # Project root: QUANT_LIVE_DATA
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -43,7 +62,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
-from LIVE.historical_live_manager import HistoricalLiveManager
+from LIVE.historical_live_manager_backup import HistoricalLiveManager
 from BROKER.FYERS.token_manager import FyersTokenManager
 
 # ============================================================
@@ -58,7 +77,7 @@ class StrategyConfig:
 
     underlying: str = "NSE:NIFTY50-INDEX"
 
-    timeframe_minutes: int = 3
+    timeframe_minutes: int = 1
 
     ema_fast: int = 5
     ema_slow: int = 20
@@ -74,8 +93,69 @@ class StrategyConfig:
 
     alerts_only: bool = True
 
+    historical_days: int = 3
+
 
 CONFIG = StrategyConfig()
+
+# One CSV containing historical and live completed straddle candles.
+STRADDLE_CSV_PATH = (
+    PROJECT_ROOT
+    / "DATABASE"
+    / "historical_data"
+    / "NIFTY_ATM_STRADDLE_3MIN.csv"
+)
+
+
+
+def update_straddle_csv(rows):
+    """Upsert combined CE + PE candle rows, avoiding duplicate timestamps."""
+
+    if rows is None or len(rows) == 0:
+        return
+
+    columns = [
+        "timestamp",
+        "ce_symbol",
+        "pe_symbol",
+        "ce_close",
+        "pe_close",
+        "straddle_close",
+    ]
+
+    new_rows = pd.DataFrame(rows).reindex(columns=columns).copy()
+    new_rows["timestamp"] = (
+        pd.to_datetime(new_rows["timestamp"], utc=True)
+        .dt.tz_convert("Asia/Kolkata")
+    )
+
+    STRADDLE_CSV_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    # Read existing CSV only if it contains data.
+    if (
+        STRADDLE_CSV_PATH.exists()
+        and STRADDLE_CSV_PATH.stat().st_size > 0
+    ):
+        existing = pd.read_csv(STRADDLE_CSV_PATH)
+        existing["timestamp"] = (
+            pd.to_datetime(existing["timestamp"], utc=True)
+            .dt.tz_convert("Asia/Kolkata")
+        )
+        combined = pd.concat([existing, new_rows], ignore_index=True)
+    else:
+        combined = new_rows
+
+    combined = (
+        combined[columns]
+        .drop_duplicates(subset=["timestamp"], keep="last")
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+
+    combined.to_csv(STRADDLE_CSV_PATH, index=False)
+
+    print(f"Straddle CSV updated: {len(combined)} candles")
+
 
 
 # ============================================================
@@ -161,6 +241,20 @@ class StraddleEMASignalEngine:
         merged["straddle_close"] = (
             merged["ce_close"] + merged["pe_close"]
         )
+
+        # Save the paired historical CE + PE candles to the straddle CSV.
+        update_straddle_csv([
+            {
+                "timestamp": row.timestamp,
+                "ce_symbol": ce_symbol,
+                "pe_symbol": pe_symbol,
+                "ce_close": row.ce_close,
+                "pe_close": row.pe_close,
+                "straddle_close": row.straddle_close,
+            }
+            for row in merged.itertuples(index=False)
+        ])
+        print("Historical straddle CSV updated:", STRADDLE_CSV_PATH)
 
         merged["ema_fast"] = merged[
             "straddle_close"
@@ -353,6 +447,20 @@ def on_completed_candles(candles):
 
     completed = EMA_ENGINE.on_completed_candles(candles)
 
+    if completed:
+        update_straddle_csv([
+            {
+                "timestamp": candle["timestamp"],
+                "ce_symbol": candle["ce_symbol"],
+                "pe_symbol": candle["pe_symbol"],
+                "ce_close": candle["ce_close"],
+                "pe_close": candle["pe_close"],
+                "straddle_close": candle["straddle_close"],
+            }
+            for candle in completed
+        ])
+        print("Live straddle CSV updated:", STRADDLE_CSV_PATH)
+
     for candle in completed:
         local_time = candle["timestamp"].to_pydatetime().astimezone(IST)
         signal = candle["signal"]
@@ -400,15 +508,18 @@ def on_completed_candles(candles):
 
 def create_live_manager(ce_symbol, pe_symbol, token_manager=None):
 
+    
+
     if not ce_symbol or not pe_symbol:
         raise ValueError("Both CE and PE symbols are required.")
 
     data_dir = PROJECT_ROOT / "DATABASE" / "historical_data"
+    print("CONFIG historical_days:", CONFIG.historical_days)
 
     manager = HistoricalLiveManager(
         symbols=[ce_symbol, pe_symbol],
         timeframe_minutes=CONFIG.timeframe_minutes,
-        start_date=None,
+        historical_days=CONFIG.historical_days,
         data_dir=data_dir,
         token_manager=token_manager,
         completed_candle_callback=None
@@ -424,6 +535,7 @@ def create_live_manager(ce_symbol, pe_symbol, token_manager=None):
     print("Storage:", data_dir)
     print("Strategy callback: Disabled")
     print("Automated orders: Disabled")
+    print("MANAGER historical_days:", manager.historical_days)
 
     return manager
 

@@ -10,7 +10,7 @@ python -m LIVE.run_historical_live_manager
 import time
 from datetime import date
 
-from LIVE.historical_live_manager import HistoricalLiveManager
+from LIVE.historical_live_manager_backup import HistoricalLiveManager
 
 
 # --------------------------------------------------

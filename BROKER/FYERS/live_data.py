@@ -193,14 +193,35 @@ class FyersLiveData:
     # SUBSCRIPTION
     # =========================================================
 
+    # def _subscribe(self):
+    #     """Subscribe only to live quotes after authentication."""
+
+    #     if self._subscriptions_sent:
+    #         return
+
+    #     print("FYERS authentication confirmed.")
+    #     print("Subscribing to live quotes...")
+
+    #     self.socket.subscribe(
+    #         symbols=self.symbols,
+    #         data_type="SymbolUpdate",
+    #     )
+
+    #     self._subscriptions_sent = True
+
+    #     print("Live quote subscription requested.")
     def _subscribe(self):
         """Subscribe only to live quotes after authentication."""
 
         if self._subscriptions_sent:
             return
 
-        print("FYERS authentication confirmed.")
-        print("Subscribing to live quotes...")
+        print("\n========== FYERS SUBSCRIPTION ==========")
+
+        for symbol in self.symbols:
+            print(f"SUBSCRIBING: {symbol}")
+
+        print("=======================================\n")
 
         self.socket.subscribe(
             symbols=self.symbols,
@@ -210,7 +231,6 @@ class FyersLiveData:
         self._subscriptions_sent = True
 
         print("Live quote subscription requested.")
-
     @staticmethod
     def _validate_symbols(symbols):
         """Validate and deduplicate a list of symbols."""
@@ -315,7 +335,6 @@ class FyersLiveData:
     # =========================================================
 
     def _handle_message(self, message):
-        """Process incoming FYERS WebSocket messages."""
 
         if not isinstance(message, dict):
             return
@@ -339,7 +358,7 @@ class FyersLiveData:
             return
 
         # Live quote message.
-        if message_type == "sf":
+        if message_type in ("sf", "if"):
             quote = self.normalize_quote(message)
 
             if self.on_quote:

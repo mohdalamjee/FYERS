@@ -1,29 +1,3 @@
-
-"""
-Live candle generator.
-
-Converts normalized FYERS quote updates into OHLCV candles.
-
-Input:
-    FyersLiveData on_quote callback dictionary.
-
-Output:
-    Current forming candle.
-    Newly completed candles.
-
-Features:
-    - Supports multiple symbols.
-    - Supports configurable timeframes.
-    - Builds OHLCV from live quotes.
-    - Converts cumulative volume into incremental volume.
-    - Seeds a current candle from historical OHLCV.
-    - Continues updating the seeded candle with live quotes.
-    - Rejects out-of-order quotes.
-    - Handles cumulative-volume resets.
-
-Default timeframe: 1 minute
-"""
-
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -93,24 +67,34 @@ class LiveCandleGenerator:
         return cls._parse_timestamp(timestamp)
 
     def _get_candle_start(self, timestamp):
-        """Find the start time of the candle interval."""
 
         interval_seconds = self.timeframe_minutes * 60
 
-        midnight = timestamp.replace(
-            hour=0,
-            minute=0,
+        session_start = timestamp.replace(
+            hour=9,
+            minute=15,
             second=0,
             microsecond=0,
         )
 
-        seconds_from_midnight = (
-            timestamp - midnight
-        ).total_seconds()
+        # Keep pre-open timestamps on their own midnight-anchored grid.
+        if timestamp < session_start:
+            midnight = timestamp.replace(
+                hour=0,
+                minute=0,
+                second=0,
+                microsecond=0,
+            )
+            elapsed_seconds = (timestamp - midnight).total_seconds()
+            interval_number = int(elapsed_seconds // interval_seconds)
+            return midnight + timedelta(
+                seconds=interval_number * interval_seconds
+            )
 
-        interval_number = int(seconds_from_midnight // interval_seconds)
+        elapsed_seconds = (timestamp - session_start).total_seconds()
+        interval_number = int(elapsed_seconds // interval_seconds)
 
-        return midnight + timedelta(
+        return session_start + timedelta(
             seconds=interval_number * interval_seconds
         )
 
@@ -160,26 +144,7 @@ class LiveCandleGenerator:
         cumulative_volume=None,
         as_of=None,
     ):
-        """
-        Seed the current candle using historical OHLCV data.
 
-        Parameters:
-            candle:
-                Historical candle dictionary containing:
-                timestamp, symbol, open, high, low, close, volume.
-
-            cumulative_volume:
-                FYERS cumulative traded volume at the historical
-                snapshot time. This becomes the live volume baseline.
-
-            as_of:
-                Historical snapshot time. Live quotes older than this
-                timestamp will be ignored.
-
-        Important:
-            Historical candle timestamps are candle START times.
-            For example, 09:50 represents 09:50-09:51.
-        """
 
         if not isinstance(candle, dict):
             raise TypeError("candle must be a dictionary.")
@@ -273,15 +238,7 @@ class LiveCandleGenerator:
         return self.get_current_candle(symbol)
 
     def update_quote(self, quote):
-        """
-        Process one normalized FYERS quote.
 
-        Returns:
-            {
-                "current_candle": dict,
-                "completed_candles": list
-            }
-        """
 
         if not isinstance(quote, dict):
             raise TypeError("quote must be a dictionary.")

@@ -1,0 +1,31 @@
+{
+    "strategy_status": "SCANNING",
+    "last_nifty_price": 25392.9,
+    "last_updated": "2026-12-22T14:30:59+05:30",
+    "active_trade": null,
+    "last_closed_trade": {
+        "trade_id": "A9A7132D12BA",
+        "status": "CLOSED",
+        "entry_time": "2026-12-22T08:29:00+00:00",
+        "exit_time": "2026-12-22T09:00:00+00:00",
+        "underlying": "NSE:NIFTY50-INDEX",
+        "expiry": "2026-12-22",
+        "strike": 25350,
+        "ce_symbol": "NSE:NIFTY26D2225350CE",
+        "pe_symbol": "NSE:NIFTY26D2225350PE",
+        "lots": 10,
+        "lot_size": 65,
+        "quantity": 650,
+        "nifty_entry": 25375.95,
+        "nifty_exit": 25392.9,
+        "ce_entry": 42.7,
+        "pe_entry": 10.75,
+        "entry_premium": 53.45,
+        "ce_exit": 51.0,
+        "pe_exit": 3.3,
+        "exit_premium": 54.3,
+        "pnl": -552.4999999999964,
+        "entry_signal": "EMA5_CROSSED_BELOW_EMA20",
+        "exit_signal": "EMA5_CROSSED_ABOVE_EMA20"
+    }
+}

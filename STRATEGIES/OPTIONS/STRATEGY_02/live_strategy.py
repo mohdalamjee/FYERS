@@ -1,21 +1,3 @@
-
-# ============================================================
-# CASH MARKET HIGH VOLUME — LIVE STRATEGY
-# ============================================================
-#
-# Strategy:
-#   - Five NSE cash-market stocks
-#   - 60-minute completed candles
-#   - Historical lookback: 7 trading sessions
-#   - Compare volume with the same hourly slot
-#   - High volume = Current volume >= 3x average volume
-#
-# Execution:
-#   - Alerts only
-#   - No automatic broker orders
-#
-# ============================================================
-
 from pathlib import Path
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
@@ -36,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
-from LIVE.historical_live_manager import HistoricalLiveManager
+from LIVE.historical_live_manager_backup import HistoricalLiveManager
 from BROKER.FYERS.token_manager import FyersTokenManager
 
 
@@ -60,10 +42,10 @@ class StrategyConfig:
 
     timeframe_minutes: int = 60
 
-    historical_sessions: int = 7
+    historical_sessions: int = 20
 
-    # Calendar-day buffer to obtain at least 7 trading sessions.
-    manager_historical_days: int = 21
+    # Calendar-day buffer to obtain at least 20 trading sessions.
+    manager_historical_days: int = 25
 
     volume_multiplier: float = 3.0
 
@@ -243,7 +225,7 @@ class HighVolumeSignalEngine:
             data = data.sort_values("timestamp")
 
             # Exclude today's candles from historical baseline.
-            today = pd.Timestamp.now(tz=IST).date()
+            today = pd.Timestamp.now(tz=IST).date() + pd.Timedelta(days=1)
 
             data = data[
                 data["timestamp"].dt.date < today
