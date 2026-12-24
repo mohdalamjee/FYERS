@@ -1,9 +1,26 @@
+"""
+NSE CASH MARKET HIGH-VOLUME STRATEGY
+Historical API polling mode (WebSocket muted/off).
+
+- Fetches fresh historical candles from FYERS at startup to seed rolling volume.
+- Polls FYERS historical API after each 5-minute candle closes.
+- Processes only completed NSE session candles (09:15 through 15:25 starts).
+- Uses the previous 20 completed candles per symbol as the volume baseline.
+- No WebSocket is started and no automated orders are placed.
+"""
+
+from __future__ import annotations
+
 from pathlib import Path
+from datetime import time as clock_time, timedelta
 from dataclasses import dataclass
-from zoneinfo import ZoneInfo
 from collections import defaultdict
+from zoneinfo import ZoneInfo
 import sys
 import time
+import math
+import threading
+import os
 
 import pandas as pd
 
@@ -12,13 +29,13 @@ import pandas as pd
 # PROJECT SETUP
 # ============================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SCRIPT_DIR.parents[2]
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-
-from LIVE.historical_live_manager_backup import HistoricalLiveManager
+from BROKER.FYERS.historical_data import FyersHistoricalData
 from BROKER.FYERS.token_manager import FyersTokenManager
 
 
@@ -26,643 +43,663 @@ from BROKER.FYERS.token_manager import FyersTokenManager
 # BLOCK 1 — CONFIGURATION
 # ============================================================
 
-IST = ZoneInfo("Asia/Kolkata")
+NSE_SESSION_START = clock_time(9, 15)
+NSE_SESSION_END = clock_time(15, 30)
+TIMEZONE = "Asia/Kolkata"
+TZ = ZoneInfo(TIMEZONE)
+
+FO_CSV_PATH = (
+    PROJECT_ROOT
+    / "DATABASE"
+    / "historical_data"
+    / "basket"
+    / "f_o.csv"
+)
+
+
+def load_symbols():
+    """Load NSE cash-market symbols from the F&O universe CSV."""
+    if not FO_CSV_PATH.exists():
+        raise FileNotFoundError(f"F&O symbol file not found: {FO_CSV_PATH}")
+
+    frame = pd.read_csv(
+        FO_CSV_PATH,
+        usecols=["SYMBOL"],
+        dtype={"SYMBOL": "string"},
+    )
+
+    values = (
+        frame["SYMBOL"]
+        .dropna()
+        .astype("string")
+        .str.strip()
+        .str.upper()
+    )
+    values = values[values.ne("")].drop_duplicates()
+
+    symbols = []
+    for value in values:
+        symbol = (
+            value
+            if value.startswith("NSE:") and value.endswith("-EQ")
+            else f"NSE:{value}-EQ"
+        )
+        if symbol not in symbols:
+            symbols.append(symbol)
+
+    if not symbols:
+        raise ValueError(f"No valid symbols found in {FO_CSV_PATH}")
+
+    print(f"Loaded {len(symbols)} symbols from {FO_CSV_PATH.name}")
+    return tuple(symbols)
 
 
 @dataclass
 class StrategyConfig:
-
-    symbols: tuple = (
-        "NSE:RELIANCE-EQ",
-        "NSE:HDFCBANK-EQ",
-        "NSE:ICICIBANK-EQ",
-        "NSE:SBIN-EQ",
-        "NSE:INFY-EQ",
-    )
-
-    timeframe_minutes: int = 60
-
-    historical_sessions: int = 20
-
-    # Calendar-day buffer to obtain at least 20 trading sessions.
-    manager_historical_days: int = 25
-
+    symbols: tuple
+    timeframe_minutes: int = 5
+    rolling_window: int = 20
+    historical_seed_days: int = 25
     volume_multiplier: float = 3.0
+    timezone: str = TIMEZONE
 
-    timezone: str = "Asia/Kolkata"
+    # Conservative request pacing. 6 requests/sec = at most 360/minute.
+    requests_per_second: float = 6.0
 
-    alerts_only: bool = True
+    # Wait a few seconds after each 5-minute boundary so FYERS can publish
+    # the completed candle.
+    candle_close_grace_seconds: int = 8
+
+    # Delay between polling cycles if the previous cycle took longer.
+    cycle_retry_seconds: int = 10
+
+    def validate(self):
+        if self.timeframe_minutes <= 0:
+            raise ValueError("timeframe_minutes must be positive.")
+        if self.rolling_window <= 0:
+            raise ValueError("rolling_window must be positive.")
+        if self.historical_seed_days <= 0:
+            raise ValueError("historical_seed_days must be positive.")
+        if self.volume_multiplier <= 0:
+            raise ValueError("volume_multiplier must be positive.")
+        if self.requests_per_second <= 0:
+            raise ValueError("requests_per_second must be positive.")
+        ZoneInfo(self.timezone)
 
 
-CONFIG = StrategyConfig()
+CONFIG = StrategyConfig(symbols=load_symbols())
+CONFIG.validate()
 
-
-DATA_DIR = (
-    PROJECT_ROOT
-    / "DATABASE"
-    / "historical_data"
-)
+# WebSocket is intentionally muted. No live client is created or started.
+ENABLE_WEBSOCKET = True
 
 VOLUME_CSV_PATH = (
-    DATA_DIR
-    / "CASH_MARKET_HIGH_VOLUME_60MIN.csv"
+    SCRIPT_DIR
+    / f"CASH_MARKET_HIGH_VOLUME_{CONFIG.timeframe_minutes}MIN_"
+      f"ROLLING{CONFIG.rolling_window}_{CONFIG.volume_multiplier:g}X.csv"
 )
+HISTORICAL_EXPORT_PATH = SCRIPT_DIR / "fresh_historical_snapshot.csv"
+ROLLING_AUDIT_PATH = SCRIPT_DIR / "rolling20_calculation_audit.csv"
 
 
 # ============================================================
-# BLOCK 2 — CSV STORAGE
+# BLOCK 2 — OUTPUT STORAGE
 # ============================================================
 
 def update_volume_csv(rows):
-
     if not rows:
         return
 
     columns = [
-        "timestamp",
-        "symbol",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "average_volume",
-        "volume_ratio",
-        "signal",
+        "timestamp", "symbol", "open", "high", "low", "close",
+        "volume", "average_volume", "volume_ratio", "signal",
     ]
-
-    new_rows = pd.DataFrame(rows).reindex(
-        columns=columns
-    )
-
+    new_rows = pd.DataFrame(rows).reindex(columns=columns)
     new_rows["timestamp"] = pd.to_datetime(
-        new_rows["timestamp"],
-        utc=True
-    ).dt.tz_convert(IST)
+        new_rows["timestamp"], utc=True
+    ).dt.tz_convert(TZ)
 
-    VOLUME_CSV_PATH.parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    if (
-        VOLUME_CSV_PATH.exists()
-        and VOLUME_CSV_PATH.stat().st_size > 0
-    ):
-
+    if VOLUME_CSV_PATH.exists() and VOLUME_CSV_PATH.stat().st_size > 0:
         existing = pd.read_csv(VOLUME_CSV_PATH)
-
         existing["timestamp"] = pd.to_datetime(
-            existing["timestamp"],
-            utc=True
-        ).dt.tz_convert(IST)
-
-        combined = pd.concat(
-            [existing, new_rows],
-            ignore_index=True
-        )
-
+            existing["timestamp"], utc=True
+        ).dt.tz_convert(TZ)
+        combined = pd.concat([existing, new_rows], ignore_index=True)
     else:
-
         combined = new_rows
 
     combined = (
-        combined
-        .drop_duplicates(
-            subset=["symbol", "timestamp"],
-            keep="last"
+        combined.drop_duplicates(
+            subset=["symbol", "timestamp"], keep="last"
         )
         .sort_values(["symbol", "timestamp"])
         .reset_index(drop=True)
     )
+    combined.to_csv(VOLUME_CSV_PATH, index=False)
 
-    combined.to_csv(
-        VOLUME_CSV_PATH,
-        index=False
+
+def write_historical_snapshot(histories):
+    frames = [
+        frame.assign(symbol=symbol)
+        for symbol, frame in histories.items()
+        if frame is not None and not frame.empty
+    ]
+    if not frames:
+        return
+
+    combined = pd.concat(frames, ignore_index=True)
+    combined["timestamp"] = pd.to_datetime(
+        combined["timestamp"], utc=True, errors="coerce"
+    ).dt.tz_convert(TZ)
+    combined = (
+        combined.dropna(subset=["timestamp"])
+        .drop_duplicates(["symbol", "timestamp"], keep="last")
+        .sort_values(["symbol", "timestamp"])
+        .reset_index(drop=True)
+    )
+    combined.to_csv(HISTORICAL_EXPORT_PATH, index=False)
+    print(
+        f"Fresh historical seed snapshot written: {HISTORICAL_EXPORT_PATH} "
+        f"({len(combined):,} rows)"
     )
 
 
 # ============================================================
-# BLOCK 3 — VOLUME SIGNAL ENGINE
+# BLOCK 3 — ROLLING VOLUME SIGNAL ENGINE
 # ============================================================
 
 class HighVolumeSignalEngine:
-
     def __init__(self, config=CONFIG):
-
         self.config = config
-
-        # Historical volume observations:
-        # {symbol: {slot: [(date, volume), ...]}}
-        self.history = defaultdict(
-            lambda: defaultdict(list)
-        )
-
+        self.timezone = ZoneInfo(config.timezone)
+        self.history = defaultdict(list)
         self.last_timestamp = {}
-
         self.processed_candles = 0
+        self.lock = threading.RLock()
 
-    # --------------------------------------------------------
-    # GET HOURLY SLOT
-    # --------------------------------------------------------
-
-    @staticmethod
-    def get_slot(timestamp):
-
-        timestamp = pd.to_datetime(
-            timestamp,
-            utc=True
-        ).tz_convert(IST)
-
-        return (
-            timestamp.hour,
-            timestamp.minute
+    def _normalise_history(self, frame):
+        data = frame[["timestamp", "volume"]].copy()
+        data["timestamp"] = pd.to_datetime(
+            data["timestamp"], utc=True, errors="coerce"
         )
-
-    # --------------------------------------------------------
-    # SEED HISTORICAL VOLUME
-    # --------------------------------------------------------
+        data["volume"] = pd.to_numeric(data["volume"], errors="coerce")
+        data = data.dropna(subset=["timestamp", "volume"])
+        data = data[data["volume"] >= 0]
+        data = (
+            data.drop_duplicates(subset=["timestamp"], keep="last")
+            .sort_values("timestamp")
+        )
+        return [
+            (row.timestamp, float(row.volume))
+            for row in data.itertuples(index=False)
+        ]
 
     def seed(self, histories):
+        print("\nSEEDING ROLLING VOLUME ENGINE FROM FRESH FYERS HISTORY")
+        with self.lock:
+            for symbol, frame in histories.items():
+                if frame is None or frame.empty:
+                    print(f"WARNING: No historical data for {symbol}.")
+                    continue
 
-        print("\nSEEDING HISTORICAL VOLUME DATA")
+                incoming = self._normalise_history(frame)
+                self.history[symbol] = incoming[-self.config.rolling_window:]
+                if self.history[symbol]:
+                    self.last_timestamp[symbol] = self.history[symbol][-1][0]
 
-        for symbol, frame in histories.items():
-
-            if frame is None or frame.empty:
-                raise ValueError(
-                    f"No historical data available for {symbol}"
+                print(
+                    f"{symbol}: fetched={len(incoming)}; "
+                    f"seeded={len(self.history[symbol])}/"
+                    f"{self.config.rolling_window}; "
+                    f"latest={self.last_timestamp.get(symbol)}"
                 )
-
-            required = {
-                "timestamp",
-                "volume"
-            }
-
-            missing = required - set(frame.columns)
-
-            if missing:
-                raise ValueError(
-                    f"{symbol} history missing columns: {missing}"
-                )
-
-            data = frame.copy()
-
-            data["timestamp"] = pd.to_datetime(
-                data["timestamp"],
-                utc=True
-            ).dt.tz_convert(IST)
-
-            data["volume"] = pd.to_numeric(
-                data["volume"],
-                errors="coerce"
-            )
-
-            data = data.dropna(
-                subset=["timestamp", "volume"]
-            )
-
-            data = data.sort_values("timestamp")
-
-            # Exclude today's candles from historical baseline.
-            today = pd.Timestamp.now(tz=IST).date() + pd.Timedelta(days=1)
-
-            data = data[
-                data["timestamp"].dt.date < today
-            ].copy()
-
-            data["session_date"] = (
-                data["timestamp"].dt.date
-            )
-
-            data["slot"] = data["timestamp"].apply(
-                self.get_slot
-            )
-
-            # Keep only the latest 7 trading sessions
-            # independently for each hourly slot.
-            for slot, slot_data in data.groupby("slot"):
-
-                slot_data = slot_data.sort_values(
-                    "timestamp"
-                )
-
-                latest_sessions = sorted(
-                    slot_data["session_date"].unique()
-                )[-self.config.historical_sessions:]
-
-                slot_data = slot_data[
-                    slot_data["session_date"].isin(
-                        latest_sessions
-                    )
-                ]
-
-                observations = []
-
-                for row in slot_data.itertuples():
-
-                    observations.append(
-                        (
-                            row.session_date,
-                            float(row.volume)
-                        )
-                    )
-
-                self.history[symbol][slot] = observations
-
-            print(
-                f"{symbol}: "
-                f"{len(data)} historical candles loaded"
-            )
-
-        print("\nHISTORICAL VOLUME ENGINE READY")
-
-    # --------------------------------------------------------
-    # PROCESS COMPLETED LIVE CANDLES
-    # --------------------------------------------------------
+        print("ROLLING VOLUME ENGINE READY")
 
     def on_completed_candles(self, candles):
-
         if not candles:
             return []
 
         results = []
+        ordered = sorted(
+            candles,
+            key=lambda item: pd.to_datetime(item["timestamp"], utc=True),
+        )
 
-        for candle in candles:
+        with self.lock:
+            for candle in ordered:
+                symbol = candle.get("symbol")
+                if symbol not in self.config.symbols:
+                    continue
+                if candle.get("timestamp") is None or candle.get("volume") is None:
+                    continue
 
-            symbol = candle.get("symbol")
+                timestamp = pd.to_datetime(candle["timestamp"], utc=True)
+                local = timestamp.tz_convert(self.timezone)
+                if not (NSE_SESSION_START <= local.time() < NSE_SESSION_END):
+                    continue
 
-            if symbol not in self.config.symbols:
-                continue
+                current_volume = float(candle["volume"])
+                if not math.isfinite(current_volume) or current_volume < 0:
+                    continue
 
-            required = [
-                "timestamp",
-                "volume"
-            ]
+                previous_timestamp = self.last_timestamp.get(symbol)
+                if previous_timestamp is not None and timestamp <= previous_timestamp:
+                    continue
 
-            if any(
-                field not in candle
-                for field in required
-            ):
-                print(
-                    f"Invalid candle received for {symbol}: "
-                    f"{candle}"
-                )
-                continue
+                observations = self.history[symbol]
+                baseline = observations[-self.config.rolling_window:]
 
-            timestamp = pd.to_datetime(
-                candle["timestamp"],
-                utc=True
-            )
+                if len(baseline) < self.config.rolling_window:
+                    print(
+                        f"{symbol} | {local} | WARMING WINDOW "
+                        f"{len(baseline)}/{self.config.rolling_window}"
+                    )
+                    observations.append((timestamp, current_volume))
+                    self.history[symbol] = observations[-self.config.rolling_window:]
+                    self.last_timestamp[symbol] = timestamp
+                    continue
 
-            # Prevent duplicate processing.
-            if (
-                symbol in self.last_timestamp
-                and timestamp <= self.last_timestamp[symbol]
-            ):
-                continue
+                baseline_volumes = [volume for _, volume in baseline]
+                average_volume = sum(baseline_volumes) / len(baseline_volumes)
 
-            local_timestamp = timestamp.tz_convert(IST)
 
-            current_date = local_timestamp.date()
+                if average_volume <= 0:
+                    observations.append((timestamp, current_volume))
+                    self.history[symbol] = observations[-self.config.rolling_window:]
+                    self.last_timestamp[symbol] = timestamp
+                    continue
 
-            slot = self.get_slot(timestamp)
+                volume_ratio = current_volume / average_volume
 
-            current_volume = float(candle["volume"])
-
-            if current_volume < 0:
-                continue
-
-            observations = self.history[symbol][slot]
-
-            # Only use observations from previous sessions.
-            previous_volumes = [
-                volume
-                for session_date, volume in observations
-                if session_date < current_date
-            ]
-
-            if len(previous_volumes) < self.config.historical_sessions:
-
-                print(
-                    f"{symbol} | {local_timestamp} | "
-                    f"Insufficient historical observations "
-                    f"for slot {slot}: {len(previous_volumes)}"
+                signal = (
+                    "HIGH_VOLUME"
+                    if volume_ratio >= self.config.volume_multiplier
+                    else None
                 )
 
-                continue
+                audit_rows = []
+                for position, (history_ts, history_volume) in enumerate(
+                    baseline, start=1
+                ):
+                    audit_rows.append({
+                        "symbol": symbol,
+                        "current_timestamp": local,
+                        "current_volume": current_volume,
+                        "window_position_oldest_to_newest": position,
+                        "historical_timestamp": history_ts.tz_convert(self.timezone),
+                        "historical_volume": history_volume,
+                        "baseline_count": len(baseline),
+                        "baseline_sum": sum(baseline_volumes),
+                        "calculated_average": average_volume,
+                        "volume_ratio": volume_ratio,
+                    })
 
-            average_volume = sum(
-                previous_volumes[-self.config.historical_sessions:]
-            ) / self.config.historical_sessions
+                audit_df = pd.DataFrame(audit_rows)
+                audit_df.to_csv(
+                    ROLLING_AUDIT_PATH,
+                    mode="a",
+                    header=not ROLLING_AUDIT_PATH.exists(),
+                    index=False,
+                )
 
-            if average_volume <= 0:
-                continue
+                results.append({
+                    "timestamp": timestamp,
+                    "symbol": symbol,
+                    "open": candle.get("open"),
+                    "high": candle.get("high"),
+                    "low": candle.get("low"),
+                    "close": candle.get("close"),
+                    "volume": current_volume,
+                    "average_volume": average_volume,
+                    "volume_ratio": volume_ratio,
+                    "signal": signal,
+                })
 
-            volume_ratio = (
-                current_volume / average_volume
-            )
-
-            signal = (
-                "HIGH_VOLUME"
-                if volume_ratio >= self.config.volume_multiplier
-                else None
-            )
-
-            result = {
-                "timestamp": timestamp,
-                "symbol": symbol,
-                "open": candle.get("open"),
-                "high": candle.get("high"),
-                "low": candle.get("low"),
-                "close": candle.get("close"),
-                "volume": current_volume,
-                "average_volume": average_volume,
-                "volume_ratio": volume_ratio,
-                "signal": signal,
-            }
-
-            results.append(result)
-
-            self.last_timestamp[symbol] = timestamp
-
-            # Add the current observation only after calculating
-            # the baseline, so it cannot affect its own average.
-            observations.append(
-                (current_date, current_volume)
-            )
-
-            # Retain only the latest 7 session observations.
-            self.history[symbol][slot] = [
-                item
-                for item in observations
-                if item[0] >= current_date
-                or item[0] < current_date
-            ][-self.config.historical_sessions:]
-
-            self.processed_candles += 1
+                # Add the current candle only after calculating its baseline.
+                observations.append((timestamp, current_volume))
+                self.history[symbol] = observations[-self.config.rolling_window:]
+                self.last_timestamp[symbol] = timestamp
+                self.processed_candles += 1
 
         return results
 
 
 # ============================================================
-# BLOCK 4 — GLOBAL SIGNAL ENGINE
+# BLOCK 4 — HISTORICAL API POLLER (WEBSOCKET MUTED)
 # ============================================================
 
-VOLUME_ENGINE = HighVolumeSignalEngine(CONFIG)
+class HistoricalPollingDataSource:
+    """
+    Fetches OHLCV directly from FYERS historical API.
 
+    The downloader is called with save=False, so old Parquet files are
+    neither read nor used as input. Historical snapshots are held in memory.
+    """
 
-# ============================================================
-# BLOCK 5 — LIVE COMPLETED CANDLE CALLBACK
-# ============================================================
+    def __init__(self, downloader, config=CONFIG):
+        self.downloader = downloader
+        self.config = config
+        self._last_request_time = 0.0
 
-def on_completed_candles(candles):
+    def _pace_request(self):
+        minimum_gap = 1.0 / self.config.requests_per_second
+        elapsed = time.monotonic() - self._last_request_time
+        if elapsed < minimum_gap:
+            time.sleep(minimum_gap - elapsed)
+        self._last_request_time = time.monotonic()
 
-    if not candles:
-        return
+    @staticmethod
+    def _completed_session_candles(frame, now):
+        if frame is None or frame.empty:
+            return pd.DataFrame()
 
-    completed = VOLUME_ENGINE.on_completed_candles(
-        candles
-    )
+        data = frame.copy()
+        data["timestamp"] = pd.to_datetime(
+            data["timestamp"], utc=True, errors="coerce"
+        )
+        data["volume"] = pd.to_numeric(data["volume"], errors="coerce")
+        data = data.dropna(subset=["timestamp", "volume"])
 
-    if not completed:
-        return
+        local = data["timestamp"].dt.tz_convert(TZ)
+        minute_of_day = local.dt.hour * 60 + local.dt.minute
+        start_minute = 9 * 60 + 15
+        end_minute = 15 * 60 + 30
 
-    update_volume_csv(completed)
+        data = data[
+            (minute_of_day >= start_minute)
+            & (minute_of_day < end_minute)
+        ].copy()
 
-    for candle in completed:
+        # Candle timestamp is its START. It is complete only when
+        # timestamp + timeframe <= current time.
+        now_utc = pd.Timestamp(now).tz_convert("UTC")
+        candle_end = (
+            pd.to_datetime(data["timestamp"], utc=True)
+            + pd.Timedelta(minutes=CONFIG.timeframe_minutes)
+        )
+        data = data[candle_end <= now_utc]
 
-        local_time = (
-            candle["timestamp"]
-            .to_pydatetime()
-            .astimezone(IST)
+        return (
+            data.drop_duplicates(["timestamp"], keep="last")
+            .sort_values("timestamp")
+            .reset_index(drop=True)
         )
 
+    def fetch_symbol(self, symbol, start_date, end_date, now):
+        self._pace_request()
+        frame = self.downloader.get_history(
+            symbol=symbol,
+            resolution=str(self.config.timeframe_minutes),
+            start_date=start_date,
+            end_date=end_date,
+            save=False,
+            session_only=True,
+        )
+        return self._completed_session_candles(frame, now)
+
+    def fetch_all(self, start_date, end_date, now):
+        histories = {}
+        failures = []
+
+        for index, symbol in enumerate(self.config.symbols, start=1):
+            try:
+                frame = self.fetch_symbol(
+                    symbol=symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                    now=now,
+                )
+                histories[symbol] = frame
+                print(
+                    f"\rHistorical fetch {index}/{len(self.config.symbols)} "
+                    f"| {symbol} | {len(frame)} completed candles",
+                    end="",
+                    flush=True,
+                )
+            except Exception as error:
+                failures.append((symbol, repr(error)))
+                print(f"\nHistorical fetch failed for {symbol}: {error!r}")
+
+        print()
+        if failures:
+            print(f"Fetch failures this cycle: {len(failures)}")
+        return histories, failures
+
+
+# ============================================================
+# BLOCK 5 — SIGNAL OUTPUT
+# ============================================================
+
+def handle_signal_rows(rows):
+    if not rows:
+        return
+
+    update_volume_csv(rows)
+
+    for candle in rows:
+        local = candle["timestamp"].to_pydatetime().astimezone(TZ)
         print("\n" + "=" * 60)
-
-        print(
-            f"CASH MARKET VOLUME MONITOR | "
-            f"{local_time:%Y-%m-%d %H:%M}"
-        )
-
+        print(f"CASH MARKET VOLUME MONITOR | {local:%Y-%m-%d %H:%M}")
         print("=" * 60)
-
         print("Symbol:", candle["symbol"])
-
-        print(
-            "Current Volume:",
-            f"{candle['volume']:,.0f}"
-        )
-
-        print(
-            "Average Volume:",
-            f"{candle['average_volume']:,.0f}"
-        )
-
-        print(
-            "Volume Ratio:",
-            f"{candle['volume_ratio']:.2f}x"
-        )
+        print("Current Volume:", f"{candle['volume']:,.0f}")
+        print("Average Volume:", f"{candle['average_volume']:,.0f}")
+        print("Volume Ratio:", f"{candle['volume_ratio']:.2f}x")
 
         if candle["signal"] == "HIGH_VOLUME":
-
             print("\n*** HIGH VOLUME SIGNAL ***")
-
-            print(
-                f"Current volume is "
-                f"{candle['volume_ratio']:.2f} times "
-                f"the historical average."
-            )
-
             print("ACTION: HIGH VOLUME ALERT")
-
         else:
-
             print("Signal: NO SIGNAL")
-
         print("=" * 60)
 
 
 # ============================================================
-# BLOCK 6 — CREATE LIVE DATA MANAGER
+# BLOCK 6 — SCHEDULER
 # ============================================================
 
-def create_live_manager(token_manager=None):
+def next_poll_time(now=None):
+    """Next 5-minute boundary plus the configured candle-close grace period."""
+    now = now or pd.Timestamp.now(tz=TZ)
+    now = now.tz_convert(TZ)
 
-    manager = HistoricalLiveManager(
-        symbols=list(CONFIG.symbols),
+    minute = now.minute
+    next_boundary_minute = ((minute // CONFIG.timeframe_minutes) + 1) * CONFIG.timeframe_minutes
 
-        timeframe_minutes=CONFIG.timeframe_minutes,
+    boundary = now.replace(second=0, microsecond=0, nanosecond=0)
+    if next_boundary_minute >= 60:
+        boundary = boundary.replace(minute=0) + pd.Timedelta(hours=1)
+    else:
+        boundary = boundary.replace(minute=next_boundary_minute)
 
-        historical_days=CONFIG.manager_historical_days,
+    return boundary + pd.Timedelta(seconds=CONFIG.candle_close_grace_seconds)
 
-        data_dir=DATA_DIR,
 
-        token_manager=token_manager,
+def wait_until(target):
+    while True:
+        now = pd.Timestamp.now(tz=TZ)
+        remaining = (target - now).total_seconds()
+        if remaining <= 0:
+            return
+        time.sleep(min(remaining, 1.0))
 
-        completed_candle_callback=None
+
+def is_weekday(now):
+    return now.weekday() < 5
+
+
+def is_market_day_session(now):
+    return (
+        is_weekday(now)
+        and NSE_SESSION_START <= now.time() < NSE_SESSION_END
     )
 
-    print("\n" + "=" * 55)
-    print("CASH MARKET LIVE DATA MANAGER CONFIGURED")
-    print("=" * 55)
 
-    print("Symbols:", CONFIG.symbols)
+class NSESessionMessages:
+    def __init__(self):
+        self.open_message_date = None
+        self.close_message_date = None
 
-    print(
-        "Timeframe:",
-        CONFIG.timeframe_minutes,
-        "minutes"
-    )
+    def check(self):
+        now = pd.Timestamp.now(tz=TZ)
+        today = now.date()
 
-    print(
-        "Historical lookback:",
-        CONFIG.historical_sessions,
-        "trading sessions"
-    )
+        if (
+            now.time() >= NSE_SESSION_START
+            and now.time() < NSE_SESSION_END
+            and self.open_message_date != today
+        ):
+            print("\nMARKET OPEN — ALL THE BEST!")
+            self.open_message_date = today
 
-    print(
-        "Volume multiplier:",
-        CONFIG.volume_multiplier
-    )
+        if (
+            now.time() >= NSE_SESSION_END
+            and self.close_message_date != today
+        ):
+            print("\nMARKET IS CLOSED — HAPPY TRADING NEXT DAY!")
+            self.close_message_date = today
 
+
+# ============================================================
+# BLOCK 7 — MAIN
+# ============================================================
+
+def main():
+    print("=" * 65)
+    print("CASH MARKET HIGH VOLUME STRATEGY — HISTORICAL POLLING")
+    print("=" * 65)
+    print("WebSocket:", "ENABLED" if ENABLE_WEBSOCKET else "MUTED / OFF")
+    print("Symbols:", len(CONFIG.symbols))
+    print("Timeframe:", CONFIG.timeframe_minutes, "minutes")
+    print("Baseline:", CONFIG.rolling_window, "previous completed candles")
+    print("Trigger:", f"{CONFIG.volume_multiplier:g}x average volume")
+    print("Historical request pace:", CONFIG.requests_per_second, "requests/sec")
     print("Automated orders: DISABLED")
 
-    return manager
-
-
-# ============================================================
-# BLOCK 7 — START LIVE PIPELINE
-# ============================================================
-
-if __name__ == "__main__":
-
-    print("=" * 60)
-    print("CASH MARKET HIGH VOLUME LIVE STRATEGY")
-    print("=" * 60)
-
     token_manager = FyersTokenManager()
-
     token_manager.ensure_valid_token()
 
-    manager = create_live_manager(
-        token_manager=token_manager
+    downloader = FyersHistoricalData()
+    poller = HistoricalPollingDataSource(downloader)
+    engine = HighVolumeSignalEngine(CONFIG)
+    messages = NSESessionMessages()
+
+    # New run outputs. They are never loaded as input.
+    for output_path in (
+        VOLUME_CSV_PATH,
+        HISTORICAL_EXPORT_PATH,
+        ROLLING_AUDIT_PATH,
+    ):
+        if output_path.exists():
+            output_path.unlink()
+
+    today = pd.Timestamp.now(tz=TZ).date()
+    seed_start = (
+        today - pd.offsets.BDay(CONFIG.historical_seed_days - 1)
+    ).date().isoformat()
+    today_string = today.isoformat()
+
+    print("\nFetching fresh historical seed data from FYERS...")
+    seed_now = pd.Timestamp.now(tz=TZ)
+    seed_histories, failures = poller.fetch_all(
+        start_date=seed_start,
+        end_date=today_string,
+        now=seed_now,
     )
 
-    try:
+    if not seed_histories:
+        raise RuntimeError("No historical data was returned by FYERS.")
 
-        print("\nStarting live data pipeline...")
+    write_historical_snapshot(seed_histories)
+    engine.seed(seed_histories)
 
-        manager.start()
-
+    if failures:
         print(
-            "\nPreparing historical volume data..."
+            f"WARNING: {len(failures)} symbols could not be seeded. "
+            "They will be attempted again in the next polling cycle."
         )
 
-        
-        with manager.lock:
+    print("\nHISTORICAL POLLING ENGINE READY")
+    print("No WebSocket connection has been started.")
+    print("Waiting for completed 5-minute candles...")
 
-            histories = {}
+    # If started mid-session, immediately fetch today's completed candles.
+    # The signal engine ignores timestamps already included in its seed.
+    while True:
+        now = pd.Timestamp.now(tz=TZ)
+        messages.check()
 
-            # --------------------------------------------------------
-            # LOAD HISTORICAL DATA
-            # --------------------------------------------------------
+        if not is_weekday(now):
+            next_day = (now + pd.Timedelta(days=1)).normalize() + pd.Timedelta(hours=9, minutes=15)
+            print(f"Weekend/market closed. Next check: {next_day}")
+            wait_until(next_day)
+            continue
 
-            for symbol in CONFIG.symbols:
-
-                history = manager.get_history(symbol)
-
-                histories[symbol] = history
-
-                print(
-                    symbol,
-                    "historical candles:",
-                    len(history)
-                )
-
-            # --------------------------------------------------------
-            # HISTORICAL TIMESTAMP DIAGNOSTIC
-            # --------------------------------------------------------
-
-            print("\n" + "=" * 60)
-            print("HISTORICAL TIMESTAMP DIAGNOSTIC")
-            print("=" * 60)
-
-            for symbol, history in histories.items():
-
-                print(f"\n{symbol}")
-                print("Columns:", history.columns.tolist())
-
-                sample = history.copy()
-
-                sample["timestamp"] = pd.to_datetime(
-                    sample["timestamp"],
-                    utc=True
-                ).dt.tz_convert(IST)
-
-                print(
-                    sample[["timestamp", "volume"]]
-                    .tail(15)
-                    .to_string(index=False)
-                )
-
-                print(
-                    "\nAvailable time slots:",
-                    sorted(
-                        sample["timestamp"]
-                        .dt.strftime("%H:%M")
-                        .unique()
-                    )
-                )
-
-            # --------------------------------------------------------
-            # SEED VOLUME ENGINE
-            # --------------------------------------------------------
-
-            VOLUME_ENGINE.seed(histories)
-
-            manager.completed_candle_callback = (
-                on_completed_candles
+        if now.time() < NSE_SESSION_START:
+            next_open = now.normalize() + pd.Timedelta(
+                hours=9, minutes=15
             )
+            print(f"Pre-market. Waiting until {next_open}.")
+            wait_until(next_open)
+            continue
 
-        print("\n" + "=" * 60)
-        print("HIGH VOLUME STRATEGY CONNECTED")
-        print("=" * 60)
+        if now.time() >= NSE_SESSION_END:
+            messages.check()
+            tomorrow = (now + pd.Timedelta(days=1)).normalize() + pd.Timedelta(
+                hours=9, minutes=15
+            )
+            print(f"Market closed. Waiting until next weekday session: {tomorrow}")
+            wait_until(tomorrow)
+            continue
 
-        print("Timeframe: 60 minutes")
+        target = next_poll_time(now)
+        print(f"\nNext historical poll scheduled for {target:%H:%M:%S} IST")
+        wait_until(target)
 
-        print("Lookback: 7 trading sessions")
+        cycle_now = pd.Timestamp.now(tz=TZ)
+        if cycle_now.time() >= NSE_SESSION_END:
+            messages.check()
+            continue
 
-        print("Trigger: 3x average volume")
+        cycle_date = cycle_now.date().isoformat()
+        print(
+            f"\nPolling FYERS historical candles at "
+            f"{cycle_now:%Y-%m-%d %H:%M:%S} IST"
+        )
 
-        print("Stocks:", len(CONFIG.symbols))
+        current_histories, cycle_failures = poller.fetch_all(
+            start_date=cycle_date,
+            end_date=cycle_date,
+            now=pd.Timestamp.now(tz=TZ),
+        )
 
-        print("Automated orders: DISABLED")
+        new_candles = []
+        for symbol, frame in current_histories.items():
+            if frame is None or frame.empty:
+                continue
+            for row in frame.itertuples(index=False):
+                new_candles.append({
+                    "timestamp": row.timestamp,
+                    "symbol": symbol,
+                    "open": getattr(row, "open", None),
+                    "high": getattr(row, "high", None),
+                    "low": getattr(row, "low", None),
+                    "close": getattr(row, "close", None),
+                    "volume": row.volume,
+                })
 
-        print("\nLIVE SIGNAL GENERATOR ACTIVE")
+        processed = engine.on_completed_candles(new_candles)
+        handle_signal_rows(processed)
 
-        print("Waiting for completed 60-minute candles...")
+        print(
+            f"Polling cycle complete | fetched symbols: "
+            f"{len(current_histories) - len(cycle_failures)}/"
+            f"{len(CONFIG.symbols)} | new candles processed: {len(processed)}"
+        )
 
-        print("Press CTRL+C to stop.")
 
-        while manager.running:
-
-            time.sleep(1)
-
+if __name__ == "__main__":
+    try:
+        main()
     except KeyboardInterrupt:
-
-        print("\nStopping live data pipeline...")
-
-        manager.stop()
-
-        print("Live data pipeline stopped.")
-
-    except Exception as error:
-
-        print("\nLIVE PIPELINE ERROR:")
-
-        print(repr(error))
-
-        manager.stop()
-
-        raise
+        print("\nStrategy stopped by user.")

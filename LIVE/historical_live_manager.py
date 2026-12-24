@@ -71,7 +71,8 @@ class HistoricalLiveManager:
         retry_interval_seconds: int = 60,
         history_requests_per_second: int = 8,
         history_requests_per_minute: int = 450,
-        use_historical_cache: bool = True,
+        use_historical_cache: bool = False,
+        persist_completed_candles: bool = False,
     ):
         if not symbols:
             raise ValueError("At least one symbol is required.")
@@ -190,6 +191,8 @@ class HistoricalLiveManager:
         self._history_request_times = deque()
         self._history_rate_lock = threading.Lock()
         self.use_historical_cache = bool(use_historical_cache)
+        # Memory-only by default: do not persist historical/live candles.
+        self.persist_completed_candles = bool(persist_completed_candles)
 
     # =========================================================
     # AUTHENTICATION
@@ -461,6 +464,13 @@ class HistoricalLiveManager:
 
         df = self._normalize_timestamps(df)
 
+        # FYERS timestamps are candle START times. Keep 09:15 through
+        # 15:25 for a 5-minute chart; exclude 15:30-start candles.
+        local_time = df["timestamp"].dt.strftime("%H:%M")
+        df = df.loc[
+            (local_time >= "09:15") & (local_time < "15:30")
+        ].copy()
+
         df["symbol"] = symbol
 
         numeric_columns = [
@@ -600,6 +610,9 @@ class HistoricalLiveManager:
         Unique key:
             timestamp + symbol
         """
+
+        if not self.persist_completed_candles:
+            return
 
         if candles is None or candles.empty:
             return
@@ -1251,7 +1264,8 @@ class HistoricalLiveManager:
             )
 
             print(
-                "Completed candles are saved to Parquet."
+                "Completed-candle Parquet persistence: "
+                f"{'ENABLED' if self.persist_completed_candles else 'DISABLED'}."
             )
 
             print(
